@@ -23,7 +23,7 @@ async def test_find_cheapest(client):
     out = await call(client, "food_find_cheapest", {"query": "پیتزا", **SHIRAZ, "max_restaurants": 3})
     assert out["restaurants_scanned"] == 3
     totals = [d["total"] for d in out["dishes"]]
-    assert totals == sorted(totals)
+    assert totals and totals == sorted(totals)
 
 
 async def test_restaurants(client):

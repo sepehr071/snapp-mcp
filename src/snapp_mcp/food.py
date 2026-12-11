@@ -101,7 +101,8 @@ async def food_find_cheapest(
 ) -> dict[str, Any]:
     """Find the cheapest way to get a dish: scans menus of nearby open restaurants plus FoodParty deals.
 
-    Ranks by total = food price after discount + packaging + delivery fee; check min_order. Slower than food_search.
+    Ranks by total = discounted food price + known packaging and delivery fees. If packaging_unknown is true,
+    the total excludes that charge. Check min_order. Slower than food_search.
     """
     loc, q = {"lat": lat, "long": long}, query.strip()
     open_vendors = [v for v in await _vendor_list(loc) if v.get("is_open") and v.get("deliver")]
@@ -122,7 +123,10 @@ async def food_find_cheapest(
     # Same dish can be in a menu and in FoodParty: keep the cheaper one.
     best: dict[int, dict[str, Any]] = {}
     for o in offers:
-        o["total"] = o["food_price"] + o["packaging"] + o["delivery_fee"]
+        packaging = o["packaging"]
+        if packaging is None:
+            o["packaging_unknown"] = True
+        o["total"] = o["food_price"] + (packaging or 0) + o["delivery_fee"]
         category = o.pop("category", "")
         if (
             _has(q, o["title"])
@@ -202,24 +206,40 @@ async def food_menu(
     query: Annotated[str | None, Field(description="Title contains this.")] = None,
     limit: Annotated[int, Field(ge=1, le=300, description="Max items.")] = 30,
 ) -> dict[str, Any]:
-    """Get one restaurant's menu: every item with price, discount, packaging fee and availability.
+    """Get one restaurant's menu with item prices, discounts and availability.
 
-    final_price = price - discount; packaging is added per item at checkout.
+    final_price = price - discount. has_packaging indicates whether the vendor charges for packaging.
+    The feed does not give the charge per item.
     """
-    data = (await _menu(vendor_code, {"lat": lat, "long": long}))["data"]
+    loc = {"lat": lat, "long": long}
+    data, state, reviews = await asyncio.gather(
+        _menu(vendor_code, loc),
+        _vendor_state(vendor_code, loc),
+        fetch(f"{FOOD_APIGW}/menu-read-model/vendor-review/{vendor_code}", loc, common=FOOD_PARAMS),
+        return_exceptions=True,
+    )
+    if isinstance(data, BaseException):
+        raise data
+    for metadata in (state, reviews):
+        if isinstance(metadata, BaseException) and not isinstance(metadata, ApiError):
+            raise metadata
     v = data["vendor"]
+    delivery = {} if isinstance(state, ApiError) else state["data"].get("delivery") or {}
+    review = {} if isinstance(reviews, ApiError) else reviews["data"] or {}
+    fee = delivery.get("fee")
     items = _menu_items(data)
     if query:
         items = [p for p in items if _has(query, p["title"])]
     return {
         "vendor": {
-            "code": v.get("vendorCode") or vendor_code,
+            "code": v.get("code") or vendor_code,
             "title": v.get("title"),
-            "rating": _stars(v.get("rating")),
-            "reviews": v.get("commentCount"),
+            "rating": _stars(review.get("rate")),
+            "reviews": review.get("reviewCount"),
             "open": v.get("isOpenNow"),
             "min_order": v.get("minOrder"),
-            "delivery_fee": _delivery_fee(v),
+            "delivery_fee": max(0, fee - (delivery.get("discount") or 0)) if fee is not None and fee >= 0 else None,
+            "has_packaging": v.get("hasPackaging"),
         },
         "total_items": len(items),
         "items": [
@@ -230,7 +250,6 @@ async def food_menu(
                 "price": p["price"],
                 "discount_pct": p["discountRatio"],
                 "final_price": p["price"] - p["discount"],
-                "packaging": p["containerPrice"],
                 "available": None if p["available"] else False,
             }
             for p in items[:limit]
@@ -242,13 +261,11 @@ async def food_menu(
 async def food_order_costs(vendor_code: VendorCode, lat: Lat, long: Long) -> dict[str, Any]:
     """Get the extra costs and conditions of ordering from one restaurant.
 
-    Delivery fee, ETA, minimum order and coupons (basket total needed, first-order only). Packaging is in food_menu.
+    Delivery fee, ETA, minimum order and coupons (basket total needed, first-order only).
     """
     loc = {"lat": lat, "long": long}
     state, rules, rewards = await asyncio.gather(
-        fetch(
-            f"{FOOD_BASE}/mobile/v2/restaurant/details/state", {**loc, "vendorCode": vendor_code}, common=FOOD_PARAMS
-        ),
+        _vendor_state(vendor_code, loc),
         fetch(f"{FOOD_BASE}/customer/order/v1/vendor/{vendor_code}/min-basket-rules", loc, common=FOOD_PARAMS),
         fetch(f"{FOOD_APIGW}/menu-read-model/vendor-rewards/{vendor_code}", loc, common=FOOD_PARAMS),
         return_exceptions=True,
@@ -496,32 +513,47 @@ async def _vendor_list(
     return [x["data"] for x in body["data"]["finalResult"] if x.get("type") == "VENDOR"]
 
 
-async def _menu(vendor_code: str, loc: dict[str, Any]) -> Any:
+async def _vendor_state(vendor_code: str, loc: dict[str, Any]) -> Any:
     return await fetch(
-        f"{FOOD_BASE}/mobile/v2/restaurant/details/dynamic",
-        {**loc, "vendorCode": vendor_code, "locale": "fa"},
-        common=FOOD_PARAMS,
+        f"{FOOD_BASE}/mobile/v2/restaurant/details/state", {**loc, "vendorCode": vendor_code}, common=FOOD_PARAMS
     )
 
 
+async def _menu(vendor_code: str, loc: dict[str, Any]) -> dict[str, Any]:
+    vendor, menu = await asyncio.gather(
+        fetch(f"{FOOD_APIGW}/menu-read-model/vendor-details/{vendor_code}", loc, common=FOOD_PARAMS),
+        fetch(f"{FOOD_APIGW}/menu-read-model/{vendor_code}", loc, common=FOOD_PARAMS),
+    )
+    return {"vendor": vendor["data"], "menus": menu["data"]["menuCategories"]}
+
+
 def _menu_items(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Unique menu products. Virtual categories (id < 0, e.g. popular) repeat real ones, so read them last."""
+    """Unique priced variations. Virtual categories repeat real ones, so read them last."""
+    packaging = 0 if data["vendor"].get("hasPackaging") is False else None
     items, seen = [], set()
-    for menu in sorted(data["menus"], key=lambda m: (m.get("categoryId") or 0) < 0):
-        for p in menu["products"]:
-            if p["id"] in seen:
-                continue
-            seen.add(p["id"])
-            items.append(
-                {
-                    **p,
-                    "categoryTitle": p.get("categoryTitle") or menu.get("category"),
-                    "discount": p.get("discount") or 0,
-                    "discountRatio": p.get("discountRatio") or 0,
-                    "containerPrice": p.get("containerPrice") or 0,
-                    "available": not p.get("disabledUntil") and p.get("stock") != 0,
-                }
-            )
+    for menu in sorted(data["menus"], key=lambda m: (m.get("id") or 0) < 0):
+        for product in menu.get("products") or []:
+            title = (product.get("title") or "").strip()
+            for p in product.get("variations") or []:
+                if p["id"] in seen:
+                    continue
+                seen.add(p["id"])
+                variant = (p.get("title") or "").strip()
+                if variant and not _has(title, variant):
+                    variant = f"{title} - {variant}"
+                discount = p.get("discount") or {}
+                items.append(
+                    {
+                        "id": p["id"],
+                        "title": variant or title,
+                        "price": p["price"],
+                        "categoryTitle": menu.get("title"),
+                        "discount": discount.get("amount") or 0,
+                        "discountRatio": discount.get("ratio") or 0,
+                        "containerPrice": packaging,
+                        "available": bool(p.get("active")) and not p.get("disabledUntil") and p.get("stock") != 0,
+                    }
+                )
     return items
 
 
@@ -535,7 +567,7 @@ async def _live_menus(codes: list[str], loc: dict[str, Any]) -> tuple[dict[str, 
         elif isinstance(r, BaseException):
             raise r
         else:
-            menus[code] = r["data"]
+            menus[code] = r
     return menus, failed
 
 

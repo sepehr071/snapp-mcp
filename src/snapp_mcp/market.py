@@ -201,11 +201,16 @@ async def market_store_products(
     """
     loc = {"lat": lat, "long": long}
     if query:
-        body = await fetch(
-            f"{MARKET_BASE}/mobile/v2/product-variation/search",
-            {**loc, "query": query, "vendorCode": vendor_code, "page": page, "page_size": 20, "size": 20},
-            common=MARKET_PARAMS,
-        )
+        try:
+            body = await fetch(
+                f"{MARKET_BASE}/mobile/v2/product-variation/search",
+                {**loc, "query": query, "vendorCode": vendor_code, "page": page, "page_size": 20, "size": 20},
+                common=MARKET_PARAMS,
+            )
+        except ApiError as e:
+            if e.status != 204:
+                raise
+            return {"total": 0, "products": []}
         data = body["data"]
         return {"total": data.get("total"), "products": [_product(p) for p in data.get("result") or []]}
     if category_id:

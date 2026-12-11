@@ -35,7 +35,7 @@ search dishes and groceries, compare real prices across hundreds of restaurants 
 - **Tools:** 21: `find_location`, `reverse_geocode`, `list_cities`, then `food_*` (9) and `market_*` (9). Most food and market tools need `lat` and `long` (not `food_reviews`, `market_reviews`, `market_product`, `list_cities`).
   Typical sequence: `find_location` -> `food_find_cheapest` -> `food_order_costs` (groceries: `market_find_cheapest` -> `market_store_info`).
 - **Units:** prices in **Toman** (1 Toman = 10 Rial), ratings 0-5.
-- **Use when:** comparing the real total (food + packaging + delivery) of dishes or groceries near an address in Iran.
+- **Use when:** comparing dish or grocery prices and delivery costs near an address in Iran.
 - **Do not use when:** the user wants to order or pay, or is outside Iran with no Iranian IP or proxy (Snappfood answers HTTP 403).
 - **Output:** compact JSON. Null and empty fields are omitted (a missing `rating` = not rated); review and description texts are cut to 400 characters (pass `full_text: true` to `food_reviews`, `market_reviews` or `market_product` for the whole text). Restaurant and store `vendor_code` values pass between tools. FoodParty and Gem deals only run in time windows.
 - **Machine-readable:** [`server.json`](https://github.com/sepehr071/snapp-mcp/blob/main/server.json) and the
@@ -64,7 +64,7 @@ restaurant's minimum order. An agent with `snapp-mcp` does that in seconds:
 ## What it can do
 
 - **Search** dishes and grocery products by name near any address in Iran
-- **Find the true cheapest option**: food price after discount + packaging + delivery, checked against live menus
+- **Compare delivered prices**: food price after discount plus known packaging and delivery charges, checked against live menus
 - **Browse** restaurants and stores with filters: free delivery, discount, coupon, rating, distance
 - **Read** full menus, store catalogs, minimum orders, delivery fees, ETAs and coupons
 - **Catch deals**: FoodParty flash deals, meals for one, Gem hunts, Market Party
@@ -191,9 +191,9 @@ delivery point. The agent gets them from `find_location` or `list_cities` first.
 | Tool | What it does |
 |---|---|
 | `food_search` | Search dishes by name; price sorts are re-checked against live menus |
-| `food_find_cheapest` | Scan nearby menus + FoodParty for the lowest total price (food + packaging + delivery) |
+| `food_find_cheapest` | Scan nearby menus and FoodParty for the lowest total with known charges |
 | `food_restaurants` | Restaurants with filters (free delivery, discount, coupon) and sorting |
-| `food_menu` | One restaurant's full menu with prices, packaging fees and availability |
+| `food_menu` | One restaurant's full menu with prices, availability and whether it charges for packaging |
 | `food_order_costs` | Delivery fee, ETA, minimum order and coupons of one restaurant |
 | `food_reviews` | Customer reviews, with what they ordered and the restaurant's reply |
 | `food_party_deals` | FoodParty flash deals still in stock, with the deal window |
@@ -222,7 +222,7 @@ All 21 tools are annotated `readOnlyHint: true` and return compact structured JS
 ## Good to know
 
 - **Prices are in Toman** (1 Toman = 10 Rial). Ratings are normalized to **0–5** (the APIs use 0-10); a missing `rating` means not rated yet (null/empty fields are omitted).
-- **True cost of a food order** = price − discount + packaging + delivery − coupon, and the basket must reach the restaurant's minimum order. `food_find_cheapest` and `food_order_costs` give the agent every piece of that.
+- **Total cost** = price − discount + packaging + delivery − coupon. The basket must reach the restaurant's minimum order. The menu feed omits packaging amounts. A `packaging_unknown` result excludes that charge from its total.
 - **Prices are checked live.** Search-index prices go stale, so `food_search` price sorts and `food_find_cheapest` re-read live menus and drop dishes that are gone, unavailable or sides (sauce, drink, ...).
 - **Persian queries match best** (`پیتزا`, `کباب`, `شیر`). Name filters treat Arabic ي/ك and half-space vs space as equal.
 - **Deals run in windows.** FoodParty and Gem only run at certain times; outside them the tools return `active: false` or `gem: null`.

@@ -67,6 +67,43 @@ def _menu(*categories):
     return {"status": True, "data": {"vendor": {"title": "v"}, "menus": menus}}
 
 
+def _read_model(api, code, legacy, *, has_packaging=False):
+    data = legacy["data"]
+    api[f"/menu-read-model/vendor-details/{code}"] = {
+        "data": {**data["vendor"], "code": code, "hasPackaging": has_packaging}
+    }
+    api[f"/menu-read-model/{code}"] = {
+        "data": {
+            "menuCategories": [
+                {
+                    "id": menu["categoryId"],
+                    "title": menu["category"],
+                    "products": [
+                        {
+                            "title": p["title"],
+                            "variations": [
+                                {
+                                    "id": p["id"],
+                                    "title": p.get("variationTitle", ""),
+                                    "price": p["price"],
+                                    "active": p.get("active", True),
+                                    "disabledUntil": p.get("disabledUntil", False),
+                                    "stock": p.get("stock"),
+                                    "discount": {"amount": p["discount"], "ratio": p["discountRatio"]}
+                                    if p.get("discount")
+                                    else None,
+                                }
+                            ],
+                        }
+                        for p in menu["products"]
+                    ],
+                }
+                for menu in data["menus"]
+            ]
+        }
+    }
+
+
 async def test_food_search_cheapest_uses_live_menu_prices(client, api):
     api["/search/api/v5/search"] = {
         "status": True,
@@ -86,7 +123,8 @@ async def test_food_search_cheapest_uses_live_menu_prices(client, api):
         "v1": _menu(("پیتزا", [(1, "پیتزا میکس", 438000, 0)]), ("سرویس اضافه", [(2, "سس پیتزا", 30000, 0)])),
         "v2": _menu(("پیتزا", [(3, "پیتزا پپرونی", 479000, 143700)])),
     }
-    api["/mobile/v2/restaurant/details/dynamic"] = lambda r: httpx.Response(200, json=menus[r.url.params["vendorCode"]])
+    for code, menu in menus.items():
+        _read_model(api, code, menu)
     result = await client.call_tool("food_search", {"query": "پیتزا", **SHIRAZ, "sort": "cheapest"})
     dishes = result.structured_content["dishes"]
     assert [(d["id"], d["final_price"], d.get("discount_pct", 0)) for d in dishes] == [(3, 335300, 30), (1, 438000, 0)]
@@ -108,12 +146,9 @@ async def test_food_find_cheapest(client, api):
     api["/search/api/v1/desktop/vendors-list"] = vendors
     api["/search/api/v4/food-party"] = fixture("food_party.json")
 
-    def menu(request):
-        if request.url.params["vendorCode"] == "0rx16o":
-            return httpx.Response(500)
-        return httpx.Response(200, json=fixture("food_menu.json"))
-
-    api["/mobile/v2/restaurant/details/dynamic"] = menu
+    for code in ("p6mr7e", "0rx16o", "0nqj9r"):
+        _read_model(api, code, fixture("food_menu.json"), has_packaging=True)
+    api["/menu-read-model/0rx16o"] = lambda r: httpx.Response(500)
     result = await client.call_tool("food_find_cheapest", {"query": "پیتزا", **SHIRAZ, "max_restaurants": 5})
     out = result.structured_content
     assert out["restaurants_scanned"] == 3 and out["failed_calls"] == 1
@@ -125,10 +160,12 @@ async def test_food_find_cheapest(client, api):
         menu_dish["vendor_code"] == "p6mr7e"
         and menu_dish["total"] == 1208000 + 32000
         and menu_dish["min_order"] == 699000
+        and menu_dish["packaging_unknown"] is True
     )
     assert "تنوری برگر" not in {d["title"] for d in out["dishes"]}
-    assert {c.url.params.get("vendorCode") for c in api.calls} >= {"p6mr7e", "0rx16o"}
-    assert "pz88qe" not in {c.url.params.get("vendorCode") for c in api.calls}
+    paths = {c.url.path for c in api.calls}
+    assert paths >= {"/menu-read-model/p6mr7e", "/menu-read-model/0rx16o"}
+    assert "/menu-read-model/pz88qe" not in paths
 
 
 async def test_food_restaurants(client, api):
@@ -169,9 +206,11 @@ async def test_food_menu(client, api):
     menu = fixture("food_menu.json")
     popular, diet, italian = menu["data"]["menus"]
     popular["products"].append(dict(diet["products"][0]))  # popular repeats real items
-    diet["products"][1].update(discount=238000, discountRatio=19, containerPrice=10000)
+    diet["products"][1].update(discount=238000, discountRatio=19, variationTitle="یک نفره")
     italian["products"][1]["disabledUntil"] = "2026-10-03 12:00:00"
-    api["/mobile/v2/restaurant/details/dynamic"] = menu
+    _read_model(api, "947evd", menu, has_packaging=True)
+    api["/mobile/v2/restaurant/details/state"] = fixture("food_vendor_state.json")
+    api["/menu-read-model/vendor-review/947evd"] = {"data": {"rate": 9.4, "reviewCount": 3275}}
 
     result = await client.call_tool("food_menu", {"vendor_code": "947evd", **SHIRAZ})
     out = result.structured_content
@@ -183,22 +222,22 @@ async def test_food_menu(client, api):
         "open": True,
         "min_order": 699000,
         "delivery_fee": 25000,
+        "has_packaging": True,
     }
     items = {i["id"]: i for i in out["items"]}
     assert out["total_items"] == 6 and len(out["items"]) == 6
     assert items[34224007]["category"] == "پیتزا رژیمی"
     assert items[34224063] == {
         "id": 34224063,
-        "title": "پیتزا رژیمی فیله گوشت",
+        "title": "پیتزا رژیمی فیله گوشت - یک نفره",
         "category": "پیتزا رژیمی",
         "price": 1238000,
         "discount_pct": 19,
         "final_price": 1000000,
-        "packaging": 10000,
     }
     assert items[26639918]["available"] is False
     assert "available" not in items[34224063]
-    assert api.calls[0].url.params["vendorCode"] == "947evd"
+    assert {c.url.path for c in api.calls} >= {"/menu-read-model/947evd", "/menu-read-model/vendor-details/947evd"}
 
     filtered = await client.call_tool("food_menu", {"vendor_code": "947evd", **SHIRAZ, "query": "رژیمی", "limit": 1})
     assert filtered.structured_content["total_items"] == 2 and len(filtered.structured_content["items"]) == 1

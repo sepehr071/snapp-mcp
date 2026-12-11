@@ -130,6 +130,12 @@ async def test_market_store_products_wrong_category(client, api):
     assert result.is_error and "subcategory_id" in result.content[0].text
 
 
+async def test_market_store_search_without_matches(client, api):
+    api["/mobile/v2/product-variation/search"] = lambda r: httpx.Response(204)
+    result = await client.call_tool("market_store_products", {"vendor_code": "32xxwe", **LOC, "query": "zxqtestnohit"})
+    assert result.structured_content == {"total": 0, "products": []}
+
+
 async def test_market_categories(client, api):
     api["/express-search/categories"] = fixture("market_categories.json")
     cats = (await client.call_tool("market_categories", LOC)).structured_content["categories"]

@@ -1135,7 +1135,7 @@ wheels = [
 
 [[package]]
 name = "snapp-mcp"
-version = "0.4.2"
+version = "0.4.3"
 source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },
@@ -1157,7 +1157,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "curl-cffi", specifier = ">=0.16.3" },
+    { name = "curl-cffi", specifier = ">=0.16.3,<0.17.1" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "httpx-curl-cffi", specifier = ">=0.1.5" },
     { name = "mcp", specifier = ">=2.2,<3" },
